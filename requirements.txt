@@ -1,0 +1,7 @@
+fastapi>=0.115,<1
+uvicorn>=0.34,<1
+python-multipart>=0.0.26,<1
+numpy>=1.26,<3
+pyvista>=0.45,<0.50
+vtk>=9.3,<10
+defusedxml>=0.7,<1

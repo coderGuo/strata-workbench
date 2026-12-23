@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.venv/
+.strata/
+__pycache__/
+*.pyc
+test-output/
+.pydeps/
+.browser-tools/
+.browser/
+test-server.log
