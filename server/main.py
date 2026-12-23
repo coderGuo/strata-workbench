@@ -1,6 +1,7 @@
 """FastAPI transport for the Strata scientific results viewer."""
 
 from pathlib import Path
+from typing import Literal
 import json
 import math
 import secrets
@@ -17,6 +18,7 @@ from vtkmodules.vtkFiltersGeometry import vtkGeometryFilter
 from vtkmodules.vtkIOXML import vtkXMLPolyDataWriter
 
 from . import catalog as cat
+from . import flow
 
 app = FastAPI(title="Strata Results API", version="1.0")
 app.add_middleware(GZipMiddleware, minimum_size=1000)
@@ -69,7 +71,8 @@ def health():
 
 @app.get("/api/cases")
 def cases():
-    output = [{key: cat.DEMO[key] for key in ("id", "title", "demo")}]
+    output = [{key: case[key] for key in ("id", "title", "demo", "summary")}
+              for case, _ in cat.BUILTINS.values()]
     for path in sorted(cat.DATA.glob("*/catalog.json")):
         with cat.REGISTRY_LOCK:
             with path.open(encoding="utf-8") as file:
@@ -159,6 +162,46 @@ def contour(case_id: str, step: str, part: str, value: float, field: str, compon
     if VALUE not in mesh.point_data:
         return poly_response(pv.PolyData())
     return poly_response(mesh.contour([value], scalars=VALUE))
+
+
+@app.get("/api/cases/{case_id}/steps/{step}/parts/{part:path}/flow")
+def get_flow(case_id: str, step: str, part: str, field: str,
+             kind: Literal["arrows", "streamlines"] = "arrows",
+             count: int = Query(80, ge=1, le=600),
+             scale: float = Query(1, ge=.25, le=4),
+             direction: Literal["forward", "backward", "both"] = "both",
+             axis: Literal["x", "y", "z"] = "z",
+             x: float | None = None, y: float | None = None, z: float | None = None,
+             radius: float | None = None):
+    try:
+        case, stage = cat.lookup(case_id, step, part)
+        mesh = cat.mesh_for(case, stage, part)
+    except (KeyError, FileNotFoundError) as error:
+        raise not_found() from error
+    if stage.get("status", {}).get(part) in ("inactive", "removed"):
+        return poly_response(pv.PolyData())
+    vectors, association = cat.field_array(mesh, field)
+    configured = case.get("metadata", {}).get("fields", {}).get(field, {})
+    if vectors is None or vectors.ndim != 2 or vectors.shape[1] != 3 or configured.get("vector") is False:
+        raise HTTPException(422, "此对象需要一个可用的三分量矢量字段。")
+    if not mesh.n_cells:
+        return poly_response(pv.PolyData())
+    bounds = mesh.bounds
+    length = math.dist(bounds[::2], bounds[1::2])
+    if not math.isfinite(length) or length <= 0:
+        return poly_response(pv.PolyData())
+    vectors = vectors.astype(float, copy=False)
+    if kind == "arrows":
+        return poly_response(flow.arrows(mesh, vectors, association, count, scale, length))
+    if count > 128:
+        raise HTTPException(422, "流线最多使用 128 个种子点。")
+    disk = None
+    disk_values = (x, y, z, radius)
+    if any(value is not None for value in disk_values):
+        if not all(value is not None and math.isfinite(value) for value in disk_values) or radius < 0:
+            raise HTTPException(422, "请输入有限的种子圆盘中心坐标和非负半径。")
+        disk = ((x, y, z), radius, axis)
+    return poly_response(flow.streamlines(mesh, vectors, association, count, length, direction, disk))
 
 
 class Probe(BaseModel):

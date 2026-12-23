@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client'
 import {
   Activity, ArrowDownToLine, ArrowRight, Axis3D, Box, Check, ChevronDown, ChevronRight,
   CircleHelp, Columns2, Crosshair, Database, Download, FolderOpen, Grid2X2, Layers3, ListTree,
-  Maximize, PanelTop, Plus, Ruler, Save, Scissors, Search, SlidersHorizontal, SquareDashed, Trash2, Upload, X,
+  Maximize, PanelTop, Plus, Ruler, Save, Scissors, Search, SlidersHorizontal, SquareDashed, Trash2, Upload, Wind, X,
 } from 'lucide-react'
 import { csv, download, json, meshBuffer, partUrl, post } from './api'
 import { PALETTES, Viewport } from './Viewport'
@@ -18,8 +18,14 @@ const DEFAULT_VIEW = {
 }
 const VIEW_NAMES = { iso: '轴测视图', top: '俯视图', front: '前视图', side: '右视图' }
 const SAVE_PREFIX = 'strata-view-v1:'
+const FLOW_NAMES = { arrows: '矢量箭头', streamlines: '流线' }
 
-function useRecords(manifest, step, field, component, target, clip, iso) {
+function flowAvailable(step, flow) {
+  return !!flow && !!step?.parts.find(part => part.id === flow.part)?.vectors?.includes(flow.field)
+    && !['inactive', 'removed'].includes(step.status?.[flow.part])
+}
+
+function useRecords(manifest, step, field, component, target, clip, iso, flow) {
   const [state, setState] = useState({ key: '', records: EMPTY, error: '', loading: true })
   const requests = useMemo(() => {
     if (!step || !manifest) return EMPTY
@@ -39,8 +45,13 @@ function useRecords(manifest, step, field, component, target, clip, iso) {
         list.push({ url: url('contour', { ...format, value: iso }), part: part.id, color: meta.color, kind: 'contour' })
       }
     }
+    if (!clip?.only && flowAvailable(step, flow)) {
+      const { part, ...params } = flow
+      list.push({ url: partUrl(manifest.id, step.id, part, 'flow', params), part, kind: flow.kind,
+        color: flow.kind === 'arrows' ? '#153f55' : '#087b72' })
+    }
     return list
-  }, [manifest, step, field, component, target, clip, iso])
+  }, [manifest, step, field, component, target, clip, iso, flow])
   const key = requests.map(item => item.url).join('|')
 
   useEffect(() => {
@@ -100,6 +111,24 @@ function numericPoint(input) {
 
 function casePath(id) { return `/api/cases/${encodeURIComponent(id)}` }
 
+function seedDefaults(step, part) {
+  const bounds = step?.parts.find(item => item.id === part)?.bounds ?? step?.bounds
+  if (!bounds) return { origin: ['0', '0', '0'], radius: '0', axis: 'z' }
+  const extent = [0, 2, 4].map(i => bounds[i + 1] - bounds[i])
+  const axis = extent.indexOf(Math.min(...extent))
+  const across = extent.filter((value, i) => i !== axis && value > 0)
+  return {
+    origin: [0, 2, 4].map(i => String(Number(((bounds[i] + bounds[i + 1]) / 2).toPrecision(9)))),
+    radius: String(Number((across.length ? Math.min(...across) * .36 : 0).toPrecision(6))),
+    axis: ['x', 'y', 'z'][axis],
+  }
+}
+
+function flowFields(manifest, part) {
+  const ids = new Set(manifest.steps.flatMap(stage => stage.parts.find(item => item.id === part)?.vectors || EMPTY))
+  return manifest.fields.filter(field => ids.has(field.id))
+}
+
 function App() {
   const [cases, setCases] = useState([])
   const [caseId, setCaseId] = useState('excavation')
@@ -125,6 +154,10 @@ function App() {
   const [slice, setSlice] = useState(null)
   const [isoForm, setIsoForm] = useState('')
   const [iso, setIso] = useState(null)
+  const [flowForm, setFlowForm] = useState(null)
+  const [flow, setFlow] = useState(null)
+  const [flowRendered, setFlowRendered] = useState(false)
+  const [compareFlowRendered, setCompareFlowRendered] = useState(false)
   const [measure, setMeasure] = useState([])
   const [coords, setCoords] = useState(['0', '0', '-6'])
   const [probePart, setProbePart] = useState('')
@@ -154,8 +187,14 @@ function App() {
     && !hidden.includes(item.id) && !['inactive', 'removed'].includes(step.status?.[item.id])
     && item.ranges[field.id]?.[String(view.component)] != null)
   const range = rangeFor(manifest, step, field, view.target, view)
-  const primary = useRecords(manifest, step, field, view.component, view.target, slice, iso)
-  const secondary = useRecords(manifest, compareStep, field, view.component, view.target, slice, iso)
+  const primary = useRecords(manifest, step, field, view.component, view.target, slice, iso, flow)
+  const secondary = useRecords(manifest, compareStep, field, view.component, view.target, slice, iso, flow)
+  const vectorParts = useMemo(() => {
+    if (!manifest) return EMPTY
+    const ids = new Set(manifest.steps.flatMap(stage => stage.parts.filter(part => part.vectors?.length).map(part => part.id)))
+    return manifest.parts.filter(part => ids.has(part.id))
+  }, [manifest])
+  const flowLabel = flow && `${FLOW_NAMES[flow.kind]} · ${manifest?.fields.find(item => item.id === flow.field)?.label || flow.field}`
 
   const options = useMemo(() => ({ ...view, range, hidden, highlighted: active, clip: slice,
     sliceOnly: slice?.only || false, status: step?.status || {} }), [view, range[0], range[1], hidden, active, slice, step])
@@ -186,6 +225,8 @@ function App() {
     setSliceForm(DEFAULT_FILTER)
     setIso(null)
     setIsoForm('')
+    setFlow(null)
+    setFlowForm(null)
     setSample(null)
     setChart(null)
     setChartBusy(false)
@@ -203,10 +244,13 @@ function App() {
     setCameraView('iso')
     setHidden([])
     json(`${casePath(caseId)}/manifest`, { signal: controller.signal }).then(data => {
-      const firstField = data.fields.find(value => value.id === 'point:displacement') || data.fields[0]
-      setStageIndex(data.demo ? Math.min(6, data.steps.length - 1) : 0)
+      if (controller.signal.aborted) return
+      const defaults = data.defaultView || {}
+      const firstField = data.fields.find(value => value.id === (defaults.field || 'point:displacement')) || data.fields[0]
+      setStageIndex(Math.max(0, data.steps.findIndex(stage => stage.id === defaults.stage)))
       setView({ ...DEFAULT_VIEW, field: firstField?.id || '', component: firstField?.components > 1 ? -1 : 0,
-        target: data.demo ? 'soil' : '' })
+        target: defaults.part || '' })
+      if (defaults.probePoint) setCoords(defaults.probePoint.map(String))
       setActive(data.parts[0]?.id || '')
       setManifest(data)
     }).catch(error => { if (!controller.signal.aborted) setFetchError(error.message) })
@@ -257,6 +301,47 @@ function App() {
     if (!parsed) { inform('请输入有效的切面原点和法向', 'error'); return }
     setSlice(parsed)
     inform('切面已应用到视图')
+  }
+
+  function openFlow() {
+    if (panel === 'flow') { activate(''); return }
+    if (!flowForm) {
+      const candidate = step.parts.find(part => part.id === active && part.vectors?.length)
+        || step.parts.find(part => part.vectors?.length)
+      const part = candidate?.id || vectorParts[0].id
+      const fieldId = candidate?.vectors.includes(view.field) ? view.field
+        : candidate?.vectors[0] || flowFields(manifest, part)[0].id
+      setFlowForm({ part, field: fieldId, kind: 'arrows', arrowCount: '100', seedCount: '32', scale: '1',
+        direction: 'both', seeds: 'auto', ...seedDefaults(step, part) })
+    }
+    activatePanel('flow')
+  }
+
+  function applyFlow() {
+    const { part, field, kind, arrowCount, seedCount, scale, direction, seeds, origin, radius, axis } = flowForm
+    const count = Number(kind === 'arrows' ? arrowCount : seedCount)
+    const maximum = kind === 'arrows' ? 600 : 128
+    if (!Number.isInteger(count) || count < 1 || count > maximum) {
+      inform(`采样数量须为 1–${maximum} 的整数`, 'error')
+      return
+    }
+    let params = { part, field, kind, count }
+    if (kind === 'arrows') {
+      if (!(+scale >= .25 && +scale <= 4)) { inform('箭头倍率须在 0.25–4 之间', 'error'); return }
+      params = { ...params, scale: +scale }
+    } else {
+      params.direction = direction
+      if (seeds === 'disk') {
+        const center = numericPoint(origin)
+        if (!center || radius.trim() === '' || !Number.isFinite(+radius) || +radius < 0) {
+          inform('请输入有效的种子圆盘中心和非负半径', 'error')
+          return
+        }
+        const [x, y, z] = center
+        params = { ...params, x, y, z, radius: +radius, axis }
+      }
+    }
+    setFlow(params)
   }
 
   function keepAnalysis(kind) {
@@ -345,7 +430,7 @@ function App() {
   }
 
   function saveView() {
-    const state = { view, stageIndex, active, hidden, slice, sliceForm, iso, isoForm, compare, linked, saved,
+    const state = { view, stageIndex, active, hidden, slice, sliceForm, iso, isoForm, flow, flowForm, compare, linked, saved,
       camera: mainView.current?.camera(), cameraView }
     try {
       localStorage.setItem(SAVE_PREFIX + caseId, JSON.stringify(state))
@@ -367,6 +452,8 @@ function App() {
       setSliceForm(saved.sliceForm || DEFAULT_FILTER)
       setIso(saved.iso ?? null)
       setIsoForm(saved.isoForm || '')
+      setFlow(saved.flow ?? null)
+      setFlowForm(saved.flowForm ?? null)
       setCompare(manifest.steps[saved.compare] ? saved.compare : null)
       setLinked(saved.linked)
       setSaved(saved.saved || [])
@@ -407,8 +494,10 @@ function App() {
   function probeCsv(history = false) {
     if (history && chart) {
       const heading = ['Stage', 'Time', 'Value', 'Unit', 'Field', 'X', 'Y', 'Z', 'Part', 'Valid']
+      const timeUnit = manifest.timeUnit
+      if (timeUnit) heading.push('TimeUnit')
       const rows = chart.data.map(item => [item.stage, item.time, item.value, chart.unit, chart.field,
-        ...chart.spec.point, item.part, item.valid])
+        ...chart.spec.point, item.part, item.valid, ...(timeUnit ? [timeUnit] : [])])
       download(`${caseId}-history.csv`, csv([heading, ...rows]), 'text/csv;charset=utf-8')
     } else if (sample?.valid) {
       download(`${caseId}-${sample.stage}-probe.csv`, csv([
@@ -424,14 +513,14 @@ function App() {
     setExportOpen(false)
     if (primary.loading || (compareStep && secondary.loading)) { inform('请等待当前网格加载完成'); return }
     try {
-      const entries = [[mainView, step], ...(compareStep ? [[secondView, compareStep]] : [])]
-      const images = await Promise.all(entries.map(async ([viewport, stage]) => {
+      const entries = [[mainView, step, flowRendered], ...(compareStep ? [[secondView, compareStep, compareFlowRendered]] : [])]
+      const images = await Promise.all(entries.map(async ([viewport, stage, vector]) => {
         const url = await viewport.current?.capture()
         if (!url) throw new Error('当前视口无法导出')
         const image = new Image()
         image.src = url
         await image.decode()
-        return { image, stage }
+        return { image, stage, vector }
       }))
       const canvas = document.createElement('canvas')
       const exportWidth = images.reduce((sum, item) => sum + item.image.naturalWidth, 0)
@@ -445,11 +534,16 @@ function App() {
       ctx.font = '600 20px sans-serif'
       ctx.fillText(manifest.title + (manifest.demo ? '  ·  演示数据' : ''), 22, 35)
       let offset = 0
-      for (const { image, stage } of images) {
+      for (const { image, stage, vector } of images) {
         ctx.drawImage(image, offset, 56)
         ctx.fillStyle = '#122034'
         ctx.font = '600 15px sans-serif'
         ctx.fillText(`${stage.id} · ${stage.label}`, offset + 18, 80)
+        if (flow && vector && !hidden.includes(flow.part)) {
+          ctx.fillStyle = '#145a54'
+          ctx.font = '600 13px sans-serif'
+          ctx.fillText(flowLabel, offset + 18, 100, Math.max(1, image.naturalWidth - 34))
+        }
         offset += image.naturalWidth
       }
       ctx.fillStyle = '#edf2f7'
@@ -475,6 +569,13 @@ function App() {
 
   const activatePanel = key => { setPanel(key); setToolbar(['probe', 'measure'].includes(key) ? key : '') }
 
+  function flowBadge(stage, data, rendered) {
+    if (!flow || data.loading || data.error || slice?.only || hidden.includes(flow.part)) return null
+    const caption = !flowAvailable(stage, flow) ? '当前结果步无此矢量场'
+      : rendered ? flowLabel : '当前参数未生成矢量图形'
+    return <div className="flow-badge"><Wind size={13} />{caption}</div>
+  }
+
   return <>
     <header className="topbar">
       <button className="brand" type="button" onClick={() => setOpen('cases')} aria-label="岩序算例列表">
@@ -493,7 +594,7 @@ function App() {
         <div>
           <div className="breadcrumb"><button onClick={() => setOpen('cases')}>算例库</button><ChevronRight size={13} /><span>结果查看</span></div>
           <div className="headline"><h1>{manifest?.title || '仿真结果查看'}</h1>{manifest?.demo && <span className="demo-chip">演示算例</span>}</div>
-          {manifest && <p>{manifest.demo ? '岩土工程 / 分步开挖' : '求解结果'} <b /> {manifest.steps.length} 个{manifest.demo ? '施工阶段' : '结果步'} <b /> {manifest.parts.length} 个模型对象</p>}
+          {manifest && <p>{manifest.category || '求解结果'} <b /> {manifest.steps.length} 个{manifest.stepLabel || '结果步'} <b /> {manifest.parts.length} 个模型对象</p>}
         </div>
         <div className="page-actions">
           <button className="button secondary" onClick={() => setOpen('cases')}><FolderOpen size={17} />打开算例</button>
@@ -543,9 +644,10 @@ function App() {
                 </div>)}
                 {slice && <button className="analysis-item" onClick={() => activatePanel('slice')}><Scissors size={16} />当前切片<ChevronRight size={15} /></button>}
                 {iso !== null && <button className="analysis-item" onClick={() => activatePanel('iso')}><Layers3 size={16} />等值面 {iso}<ChevronRight size={15} /></button>}
+                {flow && <button className="analysis-item" onClick={() => activatePanel('flow')}><Wind size={16} />{FLOW_NAMES[flow.kind]}<ChevronRight size={15} /></button>}
                 {sample && <button className="analysis-item" onClick={() => activatePanel('probe')}><Crosshair size={16} />点探针 · {sample.stage}<ChevronRight size={15} /></button>}
                 {measure.length === 2 && <button className="analysis-item" onClick={() => activatePanel('measure')}><Ruler size={16} />两点测距<ChevronRight size={15} /></button>}
-                {!saved.length && !slice && iso == null && !sample && measure.length !== 2 && <div className="empty-analysis"><Layers3 size={23} />
+                {!saved.length && !slice && iso == null && !flow && !sample && measure.length !== 2 && <div className="empty-analysis"><Layers3 size={23} />
                   <span>暂无分析结果</span><button className="small-button" onClick={() => activatePanel('slice')}><Plus size={14} />创建切片</button></div>}
               </div>}
             </div>
@@ -566,6 +668,7 @@ function App() {
                 <Tool icon={Crosshair} label="探针" active={panel === 'probe'} onClick={() => activate(panel === 'probe' ? '' : 'probe')} />
                 <Tool icon={Ruler} label="测距" active={panel === 'measure'} onClick={() => activate(panel === 'measure' ? '' : 'measure')} />
                 <IconButton icon={Layers3} label="等值面" active={panel === 'iso'} onClick={() => activate(panel === 'iso' ? '' : 'iso')} />
+                <IconButton icon={Wind} label="矢量与流线" active={panel === 'flow' || !!flow} onClick={openFlow} disabled={!vectorParts.length} />
                 <span className="divider" />
                 <Tool icon={Columns2} label="对比" active={!!compareStep} onClick={showCompare} disabled={manifest.steps.length < 2} />
               </div>
@@ -575,7 +678,7 @@ function App() {
                 <Viewport ref={mainView} resetToken={caseId} records={primary.records} bounds={step.bounds}
                   {...{ caseId, options, markers }} interaction={['probe', 'measure'].includes(toolbar) ? toolbar : ''}
                   onPick={pick} onCamera={state => { if (linked) secondView.current?.setCamera(state) }}
-                  onFailure={setFatalView} />
+                  onFailure={setFatalView} onFlowRendered={setFlowRendered} />
                 <div className="viewport-meta"><span className="stage-flag">{step.id}</span><span>{step.label}</span>
                   {step.depth != null && <span className="depth-tag">开挖 {step.depth.toFixed(1)} m</span>}</div>
                 <div className="camera-control"><Dropdown label="视角" value={cameraView} onChange={updateCamera}>
@@ -583,6 +686,7 @@ function App() {
                 </Dropdown></div>
                 <Legend {...{ field, range }} component={view.component} palette={view.palette} available={hasField} />
                 <AxisMarker />
+                {flowBadge(step, primary, flowRendered)}
                 {primary.loading && <div className="viewport-overlay"><span className="spinner" /><span>正在加载 {step.id}</span></div>}
                 {(primary.error || fatalView) && <div className="viewport-alert">{fatalView || primary.error}</div>}
                 {!primary.loading && !primary.error && !fatalView && step.parts.length === 0 && <div className="viewport-overlay">该阶段无有效网格</div>}
@@ -590,11 +694,12 @@ function App() {
               {compareStep && <div className="viewport-frame comparison">
                 <Viewport ref={secondView} resetToken="comparison" records={secondary.records} bounds={compareStep.bounds}
                   caseId={caseId} options={compareOptions} markers={noMarkers} onCamera={state => { if (linked) mainView.current?.setCamera(state) }}
-                  onFailure={setFatalView} />
+                  onFailure={setFatalView} onFlowRendered={setCompareFlowRendered} />
                 <div className="viewport-meta compare-meta"><Dropdown label="对比阶段" value={compare}
                   onChange={value => setCompare(Number(value))}>{manifest.steps.map((item, index) =>
                     <option key={item.id} value={index}>{item.id} · {item.label}</option>)}</Dropdown></div>
                 <AxisMarker />
+                {flowBadge(compareStep, secondary, compareFlowRendered)}
                 {secondary.loading && <div className="viewport-overlay"><span className="spinner" />正在加载 {compareStep.id}</div>}
                 {secondary.error && <div className="viewport-alert">{secondary.error}</div>}
               </div>}
@@ -610,7 +715,7 @@ function App() {
 
           <aside className="properties-panel panel">
             <div className="panel-heading"><SlidersHorizontal size={18} /><h2>{{
-              display: '显示属性', slice: '平面切片', probe: '点探针', measure: '两点测距', iso: '等值面',
+              display: '显示属性', slice: '平面切片', probe: '点探针', measure: '两点测距', iso: '等值面', flow: '矢量与流线',
             }[panel]}</h2>{panel !== 'display' && <IconButton icon={X} label="返回显示属性" onClick={() => activatePanel('display')} size={16} />}</div>
             {panel === 'display' && <>
               <div className="prop-section"><h3>结果云图</h3>
@@ -667,6 +772,8 @@ function App() {
                   <Toggle label="显示非激活几何" checked={view.inactive} onChange={v => changeView('inactive', v)} />}
               </div>
             </>}
+            {panel === 'flow' && flowForm && <FlowPanel {...{ manifest, step, flow, flowForm, vectorParts }}
+              change={setFlowForm} apply={applyFlow} remove={() => setFlow(null)} />}
             {panel === 'slice' && <div className="prop-section tool-properties">
               <h3>切面参数</h3>
               <label className="form-label">法向</label>
@@ -731,7 +838,7 @@ function App() {
       <div className="case-list">
         {cases.map(item => <button type="button" key={item.id} className="case-item" onClick={() => { setCaseId(item.id); setOpen('') }}>
           <span className="case-icon"><Box size={19} /></span><span><strong>{item.title}</strong>
-            <small>{item.demo ? 'S0–S10 · 分阶段基坑演示' : '已导入的求解结果'}</small></span>
+            <small>{item.summary || '已导入的求解结果'}</small></span>
           {item.id === caseId ? <Check size={17} className="check-icon" /> : <ArrowRight size={17} />}
         </button>)}
       </div>
@@ -751,14 +858,15 @@ function App() {
     </Modal>}
     {open === 'help' && <Modal title="操作说明" onClose={() => setOpen('')}><div className="help-copy">
       <p><strong>浏览</strong> 拖动旋转，滚轮缩放，右键拖动平移。场景树可隐藏或隔离对象。</p>
-      <p><strong>施工阶段</strong> 点击阶段刻度切换，播放时可保持视角、色标和已应用的切面。</p>
+      <p><strong>结果序列</strong> 点击步进刻度切换，播放时可保持视角、色标和已应用的切面。</p>
       <p><strong>分析</strong> 建立切面后可在切片上取值。探针也支持坐标输入和跨阶段曲线。</p>
+      <p><strong>矢量与流线</strong> 使用三分量字段生成定长箭头或当前结果步的流线。流线提供自动和圆盘布种。</p>
       <p><strong>保存</strong> 保存视图记录当前浏览器中的显示设置。在算例库可恢复。</p>
     </div></Modal>}
     {open === 'chart' && <Modal title="探针阶段曲线" onClose={() => setOpen('')}>
       {chartBusy ? <div className="chart-empty"><span className="spinner" />正在计算各阶段结果</div> : chart && <>
         <p className="chart-caption">{chart.field} · {chart.spec.point.map(value => Number(value.toPrecision(5))).join(', ')}</p>
-        <Chart data={chart.data} unit={chart.unit} />
+        <Chart data={chart.data} unit={chart.unit} timeUnit={manifest?.timeUnit} />
         <div className="modal-actions"><button className="button primary" onClick={() => probeCsv(true)}>
           <ArrowDownToLine size={16} />导出曲线 CSV</button></div>
       </>}
@@ -766,6 +874,70 @@ function App() {
     {notice && <div className={`toast ${notice.kind}`} role="status">{notice.kind === 'ok' ? <Check size={18} /> : <CircleHelp size={18} />}
       {notice.message}<IconButton icon={X} label="关闭提示" onClick={() => setNotice(null)} size={14} /></div>}
   </>
+}
+
+function FlowPanel({ manifest, step, flow, flowForm, vectorParts, change, apply, remove }) {
+  const draft = flowForm
+  const fields = flowFields(manifest, draft.part)
+  const field = fields.find(item => item.id === draft.field)
+  const arrows = draft.kind === 'arrows'
+  const disk = !arrows && draft.seeds === 'disk'
+  const update = (key, value) => change(old => ({ ...old, [key]: value }))
+  return <div className="prop-section tool-properties flow-properties">
+    <div className="segmented">
+      <Mode icon={ArrowRight} label="矢量箭头" active={arrows} onClick={() => update('kind', 'arrows')} />
+      <Mode icon={Wind} label="流线" active={!arrows} onClick={() => update('kind', 'streamlines')} />
+    </div>
+    <div className="field-block"><label className="form-label">矢量对象</label>
+      <Dropdown label="矢量对象" value={draft.part} onChange={part => {
+        const next = flowFields(manifest, part)
+        change({ ...draft, part, field: next.some(item => item.id === draft.field) ? draft.field : next[0].id,
+          ...seedDefaults(step, part) })
+      }}>
+        {vectorParts.map(part => <option key={part.id} value={part.id}>{part.label}</option>)}
+      </Dropdown>
+    </div>
+    <div className="field-block"><label className="form-label">矢量字段</label>
+      <Dropdown label="矢量字段" value={draft.field} onChange={value => update('field', value)}>
+        {fields.map(item => <option key={item.id} value={item.id}>
+          {item.label} · {item.association === 'point' ? '节点' : '单元'}{item.unit ? ` (${item.unit})` : ''}
+        </option>)}
+      </Dropdown>
+    </div>
+    {arrows ? <>
+      <NumberField label="箭头数量上限" value={draft.arrowCount} onChange={value => update('arrowCount', value)} />
+      <NumberField label="箭头长度倍率" value={draft.scale} onChange={value => update('scale', value)} />
+      <p className="form-hint">箭头使用 XYZ 分量指示方向，长度按模型尺度设定。</p>
+    </> : <>
+      <div className="field-block"><label className="form-label">积分方向</label>
+        <Dropdown label="积分方向" value={draft.direction} onChange={value => update('direction', value)}>
+          <option value="both">双向</option><option value="forward">顺流</option><option value="backward">逆流</option>
+        </Dropdown>
+      </div>
+      <div className="field-block"><label className="form-label">布种方式</label>
+        <Dropdown label="布种方式" value={draft.seeds} onChange={value => update('seeds', value)}>
+          <option value="auto">自动布种</option><option value="disk">圆盘布种</option>
+        </Dropdown>
+      </div>
+      <NumberField label="种子数量上限" value={draft.seedCount} onChange={value => update('seedCount', value)} />
+      {disk && <>
+        <div className="field-block"><label className="form-label">圆盘法向</label>
+          <Dropdown label="圆盘法向" value={draft.axis} onChange={value => update('axis', value)}>
+            <option value="x">X 轴</option><option value="y">Y 轴</option><option value="z">Z 轴</option>
+          </Dropdown>
+        </div>
+        <VectorInputs label="圆盘中心" values={draft.origin} onChange={value => update('origin', value)} />
+        <NumberField label={manifest.lengthUnit ? `圆盘半径 (${manifest.lengthUnit})` : '圆盘半径'}
+          value={draft.radius} onChange={value => update('radius', value)} />
+      </>}
+      <p className="form-hint">流线沿当前结果步的 XYZ 矢量场积分。{field?.association === 'cell' && '单元矢量先平均到节点。'}</p>
+    </>}
+    {!flowAvailable(step, draft) && <p className="form-hint">当前结果步的目标对象无此矢量数据。</p>}
+    <div className="tool-buttons">
+      <button className="button primary" onClick={apply}>{arrows ? '应用箭头' : '生成流线'}</button>
+      <button className="button secondary" disabled={!flow} onClick={remove}>移除</button>
+    </div>
+  </div>
 }
 
 function Tool({ icon: Icon, label, active, disabled, onClick }) {

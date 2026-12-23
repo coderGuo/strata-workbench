@@ -107,6 +107,54 @@ class ResultsAPI(unittest.TestCase):
                                   json={"point": [.5, .5, .5], "field": "point:U"}).json()
         self.assertAlmostEqual(result["value"], .5)
 
+    def test_groundwater_case_and_observation_history(self):
+        cases = self.client.get("/api/cases").json()
+        self.assertIn("groundwater", [case["id"] for case in cases])
+        root = "/api/cases/groundwater"
+        manifest = self.client.get(f"{root}/manifest").json()
+        self.assertEqual([stage["time"] for stage in manifest["steps"]], [0, 1, 3, 7, 14, 30])
+        self.assertEqual(manifest["timeUnit"], "d")
+        self.assertEqual(manifest["steps"][0]["parts"][0]["vectors"], ["point:darcy_velocity"])
+        probe = {"point": [16, 10, -10], "field": "point:hydraulic_head", "part": "aquifer"}
+        history = self.client.post(f"{root}/history", json=probe).json()
+        self.assertTrue(all(row["valid"] for row in history))
+        self.assertAlmostEqual(history[0]["value"], -.9 - .024 * 16)
+        self.assertLess(history[-1]["value"], history[0]["value"])
+
+    def test_imported_vectors_drive_geometry_from_the_original_mesh(self):
+        file = self.directory / "velocity.vtu"
+        grid = self.grid()
+        grid.point_data["V"] = np.tile([2., 0., 0.], (grid.n_points, 1))
+        grid.cell_data["Flux"] = np.tile([2., 0., 0.], (grid.n_cells, 1))
+        grid.point_data["Components"] = grid.point_data["V"].copy()
+        grid.save(file)
+        profile = {
+            "fields": {"point:Components": {"vector": False}},
+            "steps": [{"parts": {"domain": "fluid.vtu"}}],
+        }
+        result = self.import_files({"strata.json": json.dumps(profile).encode(), "fluid.vtu": file.read_bytes()})
+        self.assertEqual(result.status_code, 201)
+        root = f"/api/cases/{result.json()['id']}"
+        manifest = self.client.get(f"{root}/manifest").json()
+        self.assertEqual(manifest["steps"][0]["parts"][0]["vectors"], ["point:V", "cell:Flux"])
+        url = f"{root}/steps/S0/parts/domain/flow"
+        for field in ("point:V", "cell:Flux"):
+            with self.subTest(field=field):
+                result = self.client.get(url, params={"field": field, "count": 3})
+                self.assertEqual(result.status_code, 200, result.text)
+                self.assertGreater(read_surface(result.content).n_faces_strict, 0)
+                params = {"field": field, "kind": "streamlines", "direction": "forward",
+                          "count": 1, "x": .25, "y": .5, "z": .5, "radius": 0}
+                result = self.client.get(url, params=params)
+                self.assertEqual(result.status_code, 200, result.text)
+                flow = read_surface(result.content)
+                self.assertEqual(flow.n_lines, 1)
+                np.testing.assert_allclose(flow.points[:, 1:], .5)
+                self.assertTrue(np.all(np.diff(flow.points[:, 0]) > 0))
+                result = self.client.get(url, params={**params, "x": 10})
+                self.assertEqual(read_surface(result.content).n_cells, 0)
+        self.assertEqual(self.client.get(url, params={"field": "point:Components"}).status_code, 422)
+
     def test_parallel_and_time_indexes(self):
         parallel = self.directory / "grid.pvtu"
         writer = vtkXMLPUnstructuredGridWriter()

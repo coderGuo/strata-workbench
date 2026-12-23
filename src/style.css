@@ -114,6 +114,7 @@ h1 { font-size: clamp(24px, 2.4vw, 35px); line-height: 1.2; letter-spacing: -.03
 .depth-tag { color: #60768d; border-left: 1px solid #dbe4ee; padding-left: 6px; font-size: 10px; }
 .compare-meta { pointer-events: auto; padding: 0; }
 .compare-meta select { background: #f8fbff; }
+.flow-badge { position: absolute; top: 48px; left: 14px; display: flex; align-items: center; gap: 6px; max-width: calc(100% - 28px); color: #145a54; background: #f3fbf8eb; border: 1px solid #bed8d3; border-radius: 6px; padding: 4px 7px; font-size: 11px; font-weight: 650; pointer-events: none; }
 .camera-control { position: absolute; top: 13px; right: 13px; }
 .camera-control select { background: #f8fbffed; border-color: #c9d7e7; min-height: 31px; padding-left: 8px; font-size: 11px; font-weight: 600; }
 .split .camera-control, .split .depth-tag { display: none; }

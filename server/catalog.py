@@ -10,11 +10,13 @@ import numpy as np
 import pyvista as pv
 from defusedxml.ElementTree import parse
 
-from . import demo
+from . import demo, groundwater
 
 DATA = Path(os.environ.get("STRATA_DATA", ".strata")).resolve()
 DATA.mkdir(parents=True, exist_ok=True)
-DEMO = demo.define_case()
+BUILTINS = {case["id"]: (case, get_mesh) for case, get_mesh in (
+    (demo.define_case(), demo.mesh_for), (groundwater.define_case(), groundwater.mesh_for),
+)}
 COLORS = ["#729abf", "#64b3a9", "#e5a15d", "#bfa393", "#9b89cf", "#79ae83"]
 ALLOWED = {".vtu", ".vtp", ".pvtu", ".pvd"}
 PROFILE = "strata.json"
@@ -95,8 +97,11 @@ def from_profile(root, filename, case_id, title):
             raise ValueError(f"{part} 的单元激活规则需要 array 和非空 values。")
         if any(not isinstance(value, (int, float)) or not math.isfinite(value) for value in values):
             raise ValueError(f"{part} 的单元激活值必须是有限数值。")
+    if any("vector" in rule and not isinstance(rule["vector"], bool) for rule in metadata["fields"].values()):
+        raise ValueError("字段的 vector 选项必须是 true 或 false。")
     return {"id": case_id, "title": str(config.get("title") or title)[:80], "demo": False, "steps": stages,
-            "lengthUnit": str(config.get("lengthUnit", ""))[:16], "metadata": metadata}
+            "lengthUnit": str(config.get("lengthUnit", ""))[:16], "timeUnit": str(config.get("timeUnit", ""))[:16],
+            "metadata": metadata}
 
 
 def assemble_case(root, case_id, title):
@@ -166,7 +171,7 @@ def read_mesh(filename):
 
 def mesh_for(case, step, part):
     if case["demo"]:
-        return demo.mesh_for(step["index"], part)
+        return BUILTINS[case["id"]][1](step["index"], part)
     path = str(DATA / case["id"] / step["parts"][part])
     rule = case.get("metadata", {}).get("activeCells", {}).get(part)
     if rule:
@@ -183,8 +188,8 @@ def active_mesh(path, array, accepted):
 
 
 def read_case(case_id):
-    if case_id == DEMO["id"]:
-        return DEMO
+    if case_id in BUILTINS:
+        return BUILTINS[case_id][0]
     if not re.fullmatch(r"[a-f0-9]{12}", case_id):
         raise KeyError(case_id)
     with (DATA / case_id / "catalog.json").open(encoding="utf-8") as file:
@@ -199,7 +204,7 @@ def lookup(case_id, step_id, part=None):
     return case, step
 
 
-def data_field(mesh, key, component):
+def field_array(mesh, key):
     association, _, name = key.partition(":")
     if association not in ("point", "cell") or not name:
         return None, None
@@ -208,6 +213,13 @@ def data_field(mesh, key, component):
         return None, association
     arr = np.asarray(data[name])
     if arr.dtype.kind not in "biuf" or arr.ndim not in (1, 2):
+        return None, association
+    return arr, association
+
+
+def data_field(mesh, key, component):
+    arr, association = field_array(mesh, key)
+    if arr is None:
         return None, association
     if arr.ndim == 1:
         return (arr if component in (0, -1) else None), association
@@ -223,7 +235,7 @@ def limits(values):
     return [float(finite.min()), float(finite.max())] if finite.size else None
 
 
-def mesh_fields(mesh, is_demo):
+def mesh_fields(mesh):
     result = {}
     for association, collection in [("point", mesh.point_data), ("cell", mesh.cell_data)]:
         for name in collection.keys():
@@ -236,10 +248,9 @@ def mesh_fields(mesh, is_demo):
             if not count or count > 32:
                 continue
             key = f"{association}:{name}"
-            label, unit = demo.FIELDS.get(key, (name, "")) if is_demo else (name, "")
             indices = list(range(count)) + ([-1] if count > 1 else [])
             ranges = {str(i): limits(data_field(mesh, key, i)[0]) for i in indices}
-            result[key] = {"id": key, "label": label, "unit": unit, "association": association,
+            result[key] = {"id": key, "label": name, "unit": "", "association": association,
                            "components": count, "ranges": ranges}
     return result
 
@@ -269,15 +280,14 @@ def manifest(case_id):
             mesh = mesh_for(case, step, part)
             if not mesh.n_points or not mesh.n_cells:
                 continue
-            arrays = mesh_fields(mesh, case["demo"])
+            arrays = mesh_fields(mesh)
             if part not in inventory:
                 default_color = COLORS[len(inventory) % len(COLORS)]
                 configured = part_meta.get(part, {})
                 configured_color = configured.get("color")
                 color = configured_color if isinstance(configured_color, str) and re.fullmatch(
                     r"#[0-9a-fA-F]{6}", configured_color) else default_color
-                label, color, kind = (demo.PARTS[part] if case["demo"] else
-                                      (str(configured.get("label", part)), color, str(configured.get("kind", "mesh"))))
+                label, kind = str(configured.get("label", part)), str(configured.get("kind", "mesh"))
                 inventory[part] = {"id": part, "label": label, "color": color, "kind": kind}
             for key, spec in arrays.items():
                 if key in field_meta:
@@ -289,13 +299,18 @@ def manifest(case_id):
                 merge_ranges(update["ranges"], spec["ranges"])
                 merge_ranges(step_fields.setdefault(key, {}), spec["ranges"])
             b = [float(v) for v in mesh.bounds]
-            if all(math.isfinite(v) for v in b):
+            finite_bounds = all(math.isfinite(v) for v in b)
+            if finite_bounds:
                 bounds = b if bounds is None else [(min if i % 2 == 0 else max)(value, bounds[i])
                                                     for i, value in enumerate(b)]
             step_parts.append({"id": part, "cells": mesh.n_cells, "points": mesh.n_points,
-                               "fields": list(arrays), "ranges": {key: item["ranges"] for key, item in arrays.items()}})
+                               "bounds": b if finite_bounds else None,
+                               "fields": list(arrays),
+                               "vectors": [key for key, item in arrays.items()
+                                           if item["components"] == 3 and field_meta.get(key, {}).get("vector") is not False],
+                               "ranges": {key: item["ranges"] for key, item in arrays.items()}})
         steps.append({**{k: v for k, v in step.items() if k != "parts"}, "parts": step_parts,
                       "bounds": bounds, "ranges": step_fields})
-    return {**{key: case[key] for key in ("id", "title", "demo")}, "steps": steps,
-            "parts": list(inventory.values()), "fields": list(fields.values()),
-            "lengthUnit": "m" if case["demo"] else case.get("lengthUnit", "")}
+    properties = ("id", "title", "demo", "category", "sequenceLabel", "stepLabel", "timeUnit", "lengthUnit", "defaultView")
+    return {**{key: case[key] for key in properties if key in case}, "steps": steps,
+            "parts": list(inventory.values()), "fields": list(fields.values())}

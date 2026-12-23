@@ -34,7 +34,16 @@ def define_case():
             "id": f"S{index}", "label": title, "index": index, "time": None,
             "depth": DEPTHS[index], "parts": {part: None for part in visible_parts},
         })
-    return {"id": "excavation", "title": "城市基坑开挖", "demo": True, "steps": steps}
+    return {
+        "id": "excavation", "title": "城市基坑开挖", "demo": True, "steps": steps,
+        "category": "岩土工程 / 分步开挖", "sequenceLabel": "施工阶段", "stepLabel": "施工阶段",
+        "summary": "S0–S10 · 分阶段基坑演示", "lengthUnit": "m",
+        "defaultView": {"stage": "S6", "field": "point:displacement", "part": "soil"},
+        "metadata": {
+            "parts": {key: dict(zip(("label", "color", "kind"), values)) for key, values in PARTS.items()},
+            "fields": {key: dict(zip(("label", "unit"), values)) for key, values in FIELDS.items()},
+        },
+    }
 
 
 def active(index, part):

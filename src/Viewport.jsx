@@ -9,6 +9,7 @@ import vtkPolyData from '@kitware/vtk.js/Common/DataModel/PolyData'
 import vtkCellPicker from '@kitware/vtk.js/Rendering/Core/CellPicker'
 import vtkPlane from '@kitware/vtk.js/Common/DataModel/Plane'
 import vtkSphereSource from '@kitware/vtk.js/Filters/Sources/SphereSource'
+import vtkTubeFilter from '@kitware/vtk.js/Filters/General/TubeFilter'
 
 export const PALETTES = {
   ocean: { label: '海洋', stops: ['#244d83', '#327da5', '#59b5bf', '#b5daca', '#f1cb85', '#e48258'] },
@@ -95,15 +96,17 @@ function setStyle(scene, options) {
   stops.forEach((color, i) => scene.lut.addRGBPoint(min + (end - min) * i / (stops.length - 1), ...rgb(color)))
   scene.lut.setNanColor(.63, .68, .73, 1)
   const contours = new Set(scene.objects.filter(entry => entry.item.kind === 'contour').map(entry => entry.item.part))
+  const flows = new Set(scene.objects.filter(entry => isFlow(entry.item)).map(entry => entry.item.part))
   for (const entry of scene.objects) {
     const { actor, mapper, data, item } = entry
     const property = actor.getProperty()
     const selected = item.part === highlighted
     const isSlice = item.kind === 'slice'
+    const flow = isFlow(item)
     const stagedOut = ['inactive', 'removed'].includes(status[item.part])
     actor.setVisibility(!hidden.includes(item.part) && !(sliceOnly && item.kind === 'surface') && (inactive || !stagedOut))
-    property.setRepresentation(mode === 'wire' && !isSlice ? 1 : 2)
-    property.setEdgeVisibility(mode === 'mesh' && !isSlice && data.getNumberOfPolys() > 0)
+    property.setRepresentation(mode === 'wire' && !isSlice && !flow ? 1 : 2)
+    property.setEdgeVisibility(mode === 'mesh' && !isSlice && !flow && data.getNumberOfPolys() > 0)
     property.setEdgeColor(...rgb(selected ? '#406588' : '#5f7d99'))
     property.setEdgeOpacity?.(.34)
     property.setLineWidth(item.part === 'anchors' ? 2.6 : selected ? 2 : 1.25)
@@ -114,7 +117,8 @@ function setStyle(scene, options) {
     property.setSpecularPower(20)
     property.setColor(...rgb(item.kind === 'contour' ? '#f3ae72' : item.color))
     const opacity = stagedOut ? .18 : item.kind === 'contour' ? .78
-      : item.kind === 'surface' && contours.has(item.part) ? .28 : 1
+      : item.kind === 'surface' && flows.has(item.part) ? .25
+        : item.kind === 'surface' && contours.has(item.part) ? .28 : 1
     property.setOpacity(opacity)
     mapper.setLookupTable(scene.lut)
     mapper.setUseLookupTableScalarRange(true)
@@ -135,13 +139,17 @@ function setStyle(scene, options) {
   scene.window.render()
 }
 
+function isFlow(item) {
+  return item.kind === 'arrows' || item.kind === 'streamlines'
+}
+
 export const Viewport = forwardRef(function Viewport(
-  { records, bounds, caseId, options, markers, interaction, onPick, onCamera, onFailure, resetToken }, ref,
+  { records, bounds, caseId, options, markers, interaction, onPick, onCamera, onFailure, onFlowRendered, resetToken }, ref,
 ) {
   const host = useRef(null)
   const scene = useRef(null)
   const current = useRef({})
-  current.current = { options, bounds, interaction, onPick, onCamera, onFailure }
+  current.current = { options, bounds, interaction, onPick, onCamera, onFailure, onFlowRendered }
 
   useImperativeHandle(ref, () => ({
     orient: (kind, parallel) => {
@@ -184,7 +192,7 @@ export const Viewport = forwardRef(function Viewport(
       const rect = element.getBoundingClientRect()
       const [width, height] = view.getApiSpecificRenderWindow().getSize()
       s.picker.initializePickList()
-      s.objects.filter(({ actor, item }) => actor.getVisibility() && item.kind !== 'contour')
+      s.objects.filter(({ actor, item }) => actor.getVisibility() && ['surface', 'slice'].includes(item.kind))
         .forEach(({ actor }) => s.picker.addPickList(actor))
       s.picker.pick([(event.clientX - rect.left) * width / rect.width,
         (rect.bottom - event.clientY) * height / rect.height, 0], renderer)
@@ -232,6 +240,13 @@ export const Viewport = forwardRef(function Viewport(
         const data = reader.getOutputData(0)
         if (data?.getNumberOfPoints()) {
           const entry = { ...actorFor(data, item.color), item }
+          if (isFlow(item)) entry.actor.setPickable(false)
+          if (item.kind === 'streamlines' && bounds) {
+            const span = Math.hypot(...[0, 2, 4].map(i => bounds[i + 1] - bounds[i]))
+            entry.source = vtkTubeFilter.newInstance({ radius: span * .0009, numberOfSides: 6 })
+            entry.source.setInputData(data)
+            entry.mapper.setInputConnection(entry.source.getOutputPort())
+          }
           s.objects.push(entry)
           s.renderer.addActor(entry.actor)
         } else data?.delete()
@@ -241,6 +256,7 @@ export const Viewport = forwardRef(function Viewport(
         reader.delete()
       }
     }
+    current.current.onFlowRendered?.(s.objects.some(({ item }) => isFlow(item)))
     setStyle(s, current.current.options)
     if (bounds && s.objects.length && (s.caseId !== caseId || s.resetToken !== resetToken)) {
       s.grid && dispose(s.renderer, s.grid)

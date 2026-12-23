@@ -68,7 +68,7 @@ export function Timeline({ manifest, step, stageIndex, move, playing, setPlaying
   const stages = manifest.steps
   return <section className="timeline panel" aria-label="阶段时间轴">
     <div className="timeline-top">
-      <div className="timeline-title"><Layers3 size={18} /><strong>{manifest.demo ? '施工阶段' : '结果序列'}</strong>
+      <div className="timeline-title"><Layers3 size={18} /><strong>{manifest.sequenceLabel || '结果序列'}</strong>
         <span>{stages.length} 步</span></div>
       <span className="stage-current"><i />{step.id} · {step.label}</span>
     </div>
@@ -84,7 +84,8 @@ export function Timeline({ manifest, step, stageIndex, move, playing, setPlaying
           {stages.map((stage, i) => <button key={stage.id} className={`stage-step ${i === stageIndex ? 'chosen' : ''} ${i < stageIndex ? 'past' : ''}`}
             title={stage.label} aria-label={`切到 ${stage.id} ${stage.label}`} aria-current={i === stageIndex ? 'step' : undefined}
             onClick={() => move(i)}><i /><strong>{stage.id}</strong>
-            <span>{i === 0 || i === stages.length - 1 || i === stageIndex ? stage.label : (stage.time != null ? stage.time : '')}</span>
+            <span>{i === 0 || i === stages.length - 1 || i === stageIndex ? stage.label
+              : stage.time != null ? [stage.time, manifest.timeUnit].filter(value => value != null && value !== '').join(' ') : ''}</span>
           </button>)}
         </div>
       </div>
@@ -121,10 +122,11 @@ export function ObjectTree({ manifest, step, hidden, active, select, toggle, iso
   </>
 }
 
-export function Chart({ data, unit }) {
+export function Chart({ data, unit, timeUnit }) {
   const points = data.filter(item => item.valid)
   if (!points.length) return <div className="empty-inline">此位置在各阶段均无有效结果</div>
-  const times = data.map((item, i) => item.time ?? i)
+  const timed = data.every((item, i) => Number.isFinite(item.time) && (i === 0 || item.time >= data[i - 1].time))
+  const times = data.map((item, i) => timed ? item.time : i)
   const minX = times[0]
   const maxX = times.at(-1)
   const raw = points.map(item => item.value)
@@ -142,8 +144,8 @@ export function Chart({ data, unit }) {
           <text x="48" y={y(value) + 3} textAnchor="end"><Value value={value} /></text></g>
       })}
       {data.map((row, i) => (i === 0 || i === data.length - 1 || data.length <= 9 || i % 2 === 0)
-        && <text key={row.stage} x={x(i)} y="148" textAnchor="middle">{row.time ?? row.stage}</text>)}
-      <text x="300" y="165" textAnchor="middle">{data[0]?.time == null ? 'Stage' : 'Time'}</text>
+        && <text key={row.stage} x={x(i)} y="148" textAnchor="middle">{timed ? row.time : row.stage}</text>)}
+      <text x="300" y="165" textAnchor="middle">{timed ? (timeUnit ? `Time (${timeUnit})` : 'Time') : 'Stage'}</text>
     </g>
     <path d={path} fill="none" stroke="#168776" strokeWidth="2.5" />
     {data.map((row, i) => row.valid && <circle key={row.stage} cx={x(i)} cy={y(row.value)} r="3.5" fill="#168776" stroke="white">
